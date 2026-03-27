@@ -7,6 +7,7 @@ use crate::config::Config;
 use crate::i18n::ToolDescriptions;
 use crate::memory::{self, Memory, MemoryCategory};
 use crate::observability::{self, Observer, ObserverEvent};
+use crate::peripherals;
 use crate::providers::{self, ChatMessage, ChatRequest, ConversationMessage, Provider};
 use crate::runtime;
 use crate::security::SecurityPolicy;
@@ -431,6 +432,24 @@ impl Agent {
                 }
                 Err(e) => {
                     tracing::error!("MCP registry failed to initialize: {e:#}");
+                }
+            }
+        }
+
+        // ── Wire Hardware Peripherals ──────────────────────────────
+        if config.peripherals.enabled {
+            tracing::info!("Initializing hardware peripherals...");
+            match peripherals::create_peripheral_tools(&config.peripherals).await {
+                Ok(hw_tools) => {
+                    if !hw_tools.is_empty() {
+                        tracing::info!("Initialized {} hardware tools", hw_tools.len());
+                        tools.extend(hw_tools);
+                    } else if !config.peripherals.boards.is_empty() {
+                        tracing::warn!("Peripherals enabled in config but no tools created. ensure --features hardware is enabled.");
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("Failed to initialize peripherals: {:#}", e);
                 }
             }
         }

@@ -1,0 +1,42 @@
+[package]
+name = "zeroclaw-pico"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+cortex-m = { version = "0.7.6", features = ["inline-asm"] }
+cortex-m-rt = "0.7.3"
+panic-probe = { version = "0.3", features = ["print-defmt"] }
+defmt = "0.3"
+defmt-rtt = "0.4"
+
+# Async framework for RP2040
+#embassy-executor = { version = "0.5", features = ["task-arena-size-32768", "arch-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
+#embassy-time = { version = "0.3", features = ["defmt", "defmt-timestamp-uptime"] }
+#embassy-rp = { version = "0.1", features = ["defmt", "unstable-pac", "time-driver", "critical-section-impl"] }
+embassy-executor = { git = "https://github.com/embassy-rs/embassy", features = ["platform-cortex-m", "executor-thread", "executor-interrupt", "defmt"] }
+embassy-time = { git = "https://github.com/embassy-rs/embassy", features = ["defmt", "defmt-timestamp-uptime"] }
+embassy-rp = { git = "https://github.com/embassy-rs/embassy", features = ["defmt", "unstable-pac", "time-driver", "critical-section-impl", "rp2040", "boot2-w25q080"] }
+embassy-usb = { git = "https://github.com/embassy-rs/embassy", features = ["defmt"] }
+embassy-futures = { git = "https://github.com/embassy-rs/embassy" }
+
+# Serialization for ZeroClaw protocol
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde-json-core = "0.5"
+heapless = "0.8"
+
+# Utilities
+portable-atomic = "1.5"
+byteorder = { version = "1.5", default-features = false }
+
+[profile.release]
+debug = 2
+lto = true
+opt-level = "z"
+
+[profile.dev]
+debug = 2
+lto = true
+opt-level = 1

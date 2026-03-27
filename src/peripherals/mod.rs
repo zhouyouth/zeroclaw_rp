@@ -21,7 +21,7 @@ pub mod uno_q_bridge;
 #[cfg(feature = "hardware")]
 pub mod uno_q_setup;
 
-#[cfg(all(feature = "peripheral-rpi", target_os = "linux"))]
+#[cfg(all( target_os = "linux"))]
 pub mod rpi;
 
 #[cfg(any(feature = "hardware", feature = "peripheral-rpi"))]
@@ -157,7 +157,7 @@ pub async fn create_peripheral_tools(config: &PeripheralsConfig) -> Result<Vec<B
         }
 
         // Native transport: RPi GPIO (Linux only)
-        #[cfg(all(feature = "peripheral-rpi", target_os = "linux"))]
+        #[cfg(all( target_os = "linux"))]
         if board.transport == "native"
             && (board.board == "rpi-gpio" || board.board == "raspberry-pi")
         {

@@ -1,0 +1,19 @@
+api_key = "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"
+default_provider = "openrouter"
+default_model = "nvidia/nemotron-3-nano-30b-a3b:free"
+default_temperature = 0.7
+
+[peripherals]
+enabled = true
+boards = [
+#    { board = "rp2350", path = "/dev/tty.usbmodemZC_235X_0011" },
+    { board = "pico", path = "/dev/tty.usbmodemZC_PICO_0011" },
+]
+
+[security]
+estop = { enabled = true }
+otp = { enabled = false }
+
+[observability]
+backend = "console"
+runtime_trace_mode = "detailed"

@@ -4,8 +4,8 @@
 //! Uses BCM pin numbering (e.g. GPIO 17, 27).
 
 use crate::config::PeripheralBoardConfig;
-use crate::peripherals::Peripheral;
-use crate::tools::{Tool, ToolResult};
+use crate::peripherals::traits::Peripheral;
+use crate::tools::traits::{Tool, ToolResult};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -91,7 +91,7 @@ impl Tool for RpiGpioReadTool {
             .get("pin")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| anyhow::anyhow!("Missing 'pin' parameter"))?;
-        let pin_u8 = pin as u8;
+        let pin_u8 = u8::try_from(pin).map_err(|_| anyhow::anyhow!("Pin number {} is out of range (0-255)", pin))?;
 
         let value = tokio::task::spawn_blocking(move || {
             let gpio = rppal::gpio::Gpio::new()?;
@@ -105,7 +105,11 @@ impl Tool for RpiGpioReadTool {
 
         Ok(ToolResult {
             success: true,
-            output: format!("pin {} = {}", pin, value),
+            output: json!({
+                "pin": pin,
+                "value": value,
+                "state": if value == 1 { "High" } else { "Low" }
+            }).to_string(),
             error: None,
         })
     }
@@ -150,7 +154,7 @@ impl Tool for RpiGpioWriteTool {
             .get("value")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| anyhow::anyhow!("Missing 'value' parameter"))?;
-        let pin_u8 = pin as u8;
+        let pin_u8 = u8::try_from(pin).map_err(|_| anyhow::anyhow!("Pin number {} is out of range (0-255)", pin))?;
         let level = match value {
             0 => rppal::gpio::Level::Low,
             _ => rppal::gpio::Level::High,
@@ -166,7 +170,11 @@ impl Tool for RpiGpioWriteTool {
 
         Ok(ToolResult {
             success: true,
-            output: format!("pin {} = {}", pin, value),
+            output: json!({
+                "pin": pin,
+                "value": value,
+                "action": "write"
+            }).to_string(),
             error: None,
         })
     }
