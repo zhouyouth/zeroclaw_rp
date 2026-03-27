@@ -19,7 +19,7 @@ embassy-rp = { version = "0.10.0", git = "https://github.com/embassy-rs/embassy"
     "rp235xa",
     "rt",
     "binary-info",
-    "imagedef-nonsecure-exe"
+    "imagedef-secure-exe"
 ] }
 
 embassy-usb = { version = "0.6.0", git = "https://github.com/embassy-rs/embassy", features = ["defmt"] }

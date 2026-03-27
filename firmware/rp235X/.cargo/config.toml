@@ -1,5 +1,5 @@
 [target.'cfg(all(target_arch = "arm", target_os = "none"))']
-runner = "probe-rs run --chip RP235x"
+runner = "probe-rs run --chip RP2350" # 确保芯片型号准确
 #runner = "elf2uf2-rs -d"
 #runner = "picotool load -u -v -x -t elf"
 
@@ -8,4 +8,3 @@ target = "thumbv8m.main-none-eabihf"
 
 [env]
 DEFMT_LOG = "debug"
-

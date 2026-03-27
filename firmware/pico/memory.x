@@ -1,13 +1,14 @@
 MEMORY {
-    BOOT2 : ORIGIN = 0x10000000, LENGTH = 0x100
-    FLASH : ORIGIN = 0x10000100, LENGTH = 2048K - 0x100
-    RAM   : ORIGIN = 0x20000000, LENGTH = 264K
-}
+     /* RP2350 (Pico 2) 拥有 4MB Flash 和 520KB RAM */
+     FLASH : ORIGIN = 0x10000000, LENGTH = 4096K
+     RAM   : ORIGIN = 0x20000000, LENGTH = 520K
+// Hidden Lines
 
-EXTERN(BOOT2_FIRMWARE)
+ /* 强制保留引导块定义 */
+ EXTERN(RP2350_IMAGE_DEF);
 
-SECTIONS {
-    .boot2 : {
-        *(.boot2 .boot2.*);
-    } > BOOT2
-}
+ /* 正常链接所需符号 */
+ EXTERN(__vectors);
+ EXTERN(PICOTOOL_HEADER);
+
+ __stack_size__ = 0x4000;
