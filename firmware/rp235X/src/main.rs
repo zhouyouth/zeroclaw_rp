@@ -9,11 +9,12 @@ use embassy_futures::join::join;
 use embassy_rp::adc::{Adc, Async, Channel, Config as AdcConfig, InterruptHandler as AdcInterruptHandler};
 use embassy_rp::bind_interrupts;
 use embassy_rp::block::ImageDef;
+use embassy_time::{Duration, Timer};
 use embassy_rp::gpio::{AnyPin, Drive, Flex, Level, Output};
 use embassy_rp::peripherals::{DMA_CH0, PIO0, PIO1, USB, PIN_23, PIN_24, PIN_25, PIN_29};
 use embassy_rp::pio_programs::uart::{PioUartRx, PioUartRxProgram, PioUartTx, PioUartTxProgram};
 use embassy_rp::usb::{Driver as UsbDriver, InterruptHandler as UsbInterruptHandler};
-use embassy_rp::{pio, Peri};
+use embassy_rp::{pio, Peri, interrupt::{InterruptExt, Priority}};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use cyw43::{A4, Aligned, Control};
 use embassy_sync::pipe::Pipe;
@@ -85,13 +86,19 @@ async fn main(_spawner: Spawner) {
     // Initialize RP2350 with default clocks
     let p = embassy_rp::init(Default::default());
 
+    // --- 关键修复：提升 USB 中断优先级 ---
+    // 在 RP2350 上，默认优先级为 P3（最低）。将其设为 P0（最高）确保串口不掉线。
+    unsafe {
+        embassy_rp::interrupt::USBCTRL_IRQ.set_priority(Priority::P0);
+    }
+
     // USB Driver Setup
     let driver = UsbDriver::new(p.USB, Irqs);
-    let mut config = Config::new(0xCAFE, 0x000A); // 再次更改 PID 彻底清除驱动缓存
+    let mut config = Config::new(0xCAFE, 0x000B); // 更新 PID 强制主机重新识别
     config.manufacturer = Some("ZeroClaw Labs");
     config.product = Some("ZeroClaw RP235X PIO-Bridge");
     config.serial_number = Some("ZC-235X-001");
-    config.max_power = 100;
+    config.max_power = 500; // 增加供电申请，防止 Wi-Fi 启动时电压不稳导致 USB 断开
     config.max_packet_size_0 = 64;
 
     // // USB Buffers
@@ -138,32 +145,42 @@ async fn main(_spawner: Spawner) {
     );
 
     let class = CdcAcmClass::new(&mut builder, usb_state, 64);
-    let mut usb = builder.build();
-    let (mut usb_tx, mut usb_rx) = class.split();
+    let usb = builder.build();
 
-    // Task 1: USB Run
-    let usb_fut = usb.run();
+    // --- 1. 优先启动 USB 任务 ---
+    // 将 USB 逻辑打包成独立任务，确保即使 Wi-Fi 挂起，USB 握手也可能已经完成
+    _spawner.spawn(usb_task(usb).unwrap());
+    _spawner.spawn(usb_interface_task(class, cmd_writer, resp_reader).unwrap());
 
-    // Task 2: USB Interface
-    let usb_interface_fut = async {
-        loop {
-            usb_rx.wait_connection().await;
-            info!("USB Connected");
-            let _ = join(
-                usb_read(&mut usb_rx, &mut cmd_writer),
-                usb_write(&mut usb_tx, &resp_reader),
-            ).await;
-        }
-    };
-
-    // --- 启动后台任务：初始化 Wi-Fi 并处理指令 ---
+    // --- 2. 延迟启动 Wi-Fi 任务 ---
     _spawner.spawn(init_wifi_and_worker(
         p.PIO1, p.PIN_23, p.PIN_25, p.PIN_24, p.PIN_29, p.DMA_CH0,
         cmd_reader, resp_writer, adc, temp_sensor,
-    ).unwrap()); 
-
-    join(usb_fut, usb_interface_fut).await;
+    ).unwrap());
 }
+
+#[embassy_executor::task]
+async fn usb_task(mut usb: embassy_usb::UsbDevice<'static, UsbDriver<'static, USB>>) {
+    usb.run().await;
+}
+
+#[embassy_executor::task]
+async fn usb_interface_task(
+    class: CdcAcmClass<'static, UsbDriver<'static, USB>>,
+    mut cmd_writer: embassy_sync::pipe::Writer<'static, NoopRawMutex, 512>,
+    resp_reader: embassy_sync::pipe::Reader<'static, NoopRawMutex, 512>,
+) {
+    let (mut usb_tx, mut usb_rx) = class.split();
+    loop {
+        usb_rx.wait_connection().await;
+        info!("USB Serial Connected");
+        let _ = join(
+            usb_read(&mut usb_rx, &mut cmd_writer),
+            usb_write(&mut usb_tx, &resp_reader),
+        ).await;
+    }
+}
+
 #[embassy_executor::task]
 async fn init_wifi_and_worker(
     pio_periph: Peri<'static, PIO1>,
@@ -177,39 +194,48 @@ async fn init_wifi_and_worker(
     mut adc: Adc<'static, Async>,
     mut temp_sensor: Channel<'static>,
 ) {
-    // --- Wi-Fi 初始化代码已注释以排查串口问题 ---
-    // // 1. 显式开启电源 (关键：Pico 2 W 必须将 23 脚拉高)
+    // 显著延长延迟，直到 USB 稳定
+    Timer::after(Duration::from_secs(3)).await;
+
+    // 1. 显式开启电源 (关键：Pico 2 W 必须将 23 脚拉高)
     let mut pwr = Output::new(pwr_pin, Level::High);
     pwr.set_high();
 
     let cs = Output::new(cs_pin, Level::High);
     let mut pio_wifi = pio::Pio::new(pio_periph, Irqs);
-
-    //let pio_freq = fixed::FixedU32::from_num(25_000_000);
+    let pio_freq = fixed::FixedU32::from_num(25_000_000);
     let dma_instance = embassy_rp::dma::Channel::new(dma_ch, Irqs);
-    //下面的代码导致了串口不 显示不显示了
-    // let spi = cyw43_pio::PioSpi::new(
-    //     &mut pio_wifi.common,
-    //     pio_wifi.sm0,
-    //     pio_freq,
-    //     pio_wifi.irq0,
-    //     cs,
-    //     dio_pin,
-    //     clk_pin,
-    //     dma_instance,
-    // );
+
+    // 初始化 PIO SPI
+    let spi = cyw43_pio::PioSpi::new(
+        &mut pio_wifi.common,
+        pio_wifi.sm0,
+        pio_freq,
+        pio_wifi.irq0,
+        cs, // 这里 cs 必须由 PioSpi 接管
+        dio_pin,
+        clk_pin,
+        dma_instance,
+    );
 
     static STATE: StaticCell<cyw43::State> = StaticCell::new();
     let state = STATE.init(cyw43::State::new());
 
-    // // 2. 初始化驱动
-    // let (_net_device, mut control, runner) = cyw43::new(state, pwr, spi, &FW, &CLM).await;
+    // 2. 初始化驱动并启动 Runner (必须启动 Runner 否则会阻塞中断)
+    let (_net_device, mut control, runner) = cyw43::new(state, pwr, spi, &FW, &CLM).await;
 
-    // unsafe { embassy_executor::Spawner::for_current_executor() }.await.spawn(cyw43_task(runner).unwrap());
-    // control.init(&*CLM).await;
+    // 必须在初始化硬件后立即 spawn cyw43_task
+    let spawner = unsafe { embassy_executor::Spawner::for_current_executor() }.await;
+    spawner.spawn(cyw43_task(runner).unwrap());
+    
+    // 初始化控制界面
+    // 在某些版本中，如果 init 挂起，会让出 CPU，确保不会影响 USB
+    control.init(&*CLM).await;
 
-    // info!("ZeroClaw: CYW43 Initialized successfully.");
-    command_worker(cmd_reader, resp_writer, &mut adc, &mut temp_sensor, None).await;
+    info!("ZeroClaw: CYW43 Initialized successfully.");
+    
+    // 启动指令处理循环
+    command_worker(cmd_reader, resp_writer, &mut adc, &mut temp_sensor, Some(control)).await;
 }
 /// 定义符合 Runner 生成逻辑的 Bus 类型
 type CywBus = cyw43::SpiBus<Output<'static>, cyw43_pio::PioSpi<'static, PIO1, 0>>;
@@ -335,6 +361,12 @@ async fn execute_command(
                     return (false, result, error);
                 }
 
+                // 安全检查：严禁通过通用指令操作 Wi-Fi 关键引脚
+                if [23, 24, 29].contains(&pin_num) {
+                    error.push_str("RESERVED_WIFI_PIN").ok();
+                    return (false, result, error);
+                }
+
                 let output_mask = PIN_OUTPUT_MASK.load(core::sync::atomic::Ordering::Relaxed);
                 if (output_mask & (1 << pin_num)) != 0 {
                     let value_mask = PIN_VALUE_MASK.load(core::sync::atomic::Ordering::Relaxed);
@@ -358,6 +390,12 @@ async fn execute_command(
             if let (Some(pin_num), Some(val)) = (req.params.pin, req.params.value) {
                 if pin_num > 47 { // RP2350 has up to 48 GPIOs in some packages
                     error.push_str("INVALID_PIN").ok();
+                    return (false, result, error);
+                }
+
+                // 安全检查：严禁通过通用指令操作 Wi-Fi 关键引脚
+                if [23, 24, 29].contains(&pin_num) {
+                    error.push_str("RESERVED_WIFI_PIN").ok();
                     return (false, result, error);
                 }
 
