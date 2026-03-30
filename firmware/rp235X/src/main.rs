@@ -177,36 +177,39 @@ async fn init_wifi_and_worker(
     mut adc: Adc<'static, Async>,
     mut temp_sensor: Channel<'static>,
 ) {
-    // 1. 显式开启电源 (关键：Pico 2 W 必须将 23 脚拉高)
+    // --- Wi-Fi 初始化代码已注释以排查串口问题 ---
+    // // 1. 显式开启电源 (关键：Pico 2 W 必须将 23 脚拉高)
     let mut pwr = Output::new(pwr_pin, Level::High);
     pwr.set_high();
 
     let cs = Output::new(cs_pin, Level::High);
     let mut pio_wifi = pio::Pio::new(pio_periph, Irqs);
-    let pio_freq = fixed::FixedU32::from_num(25_000_000);
+
+    //let pio_freq = fixed::FixedU32::from_num(25_000_000);
     let dma_instance = embassy_rp::dma::Channel::new(dma_ch, Irqs);
-    let spi = cyw43_pio::PioSpi::new(
-        &mut pio_wifi.common,
-        pio_wifi.sm0,
-        pio_freq,
-        pio_wifi.irq0,
-        cs,
-        dio_pin,
-        clk_pin,
-        dma_instance,
-    );
+    //下面的代码导致了串口不 显示不显示了
+    // let spi = cyw43_pio::PioSpi::new(
+    //     &mut pio_wifi.common,
+    //     pio_wifi.sm0,
+    //     pio_freq,
+    //     pio_wifi.irq0,
+    //     cs,
+    //     dio_pin,
+    //     clk_pin,
+    //     dma_instance,
+    // );
 
     static STATE: StaticCell<cyw43::State> = StaticCell::new();
     let state = STATE.init(cyw43::State::new());
 
-    // 2. 初始化驱动
-    let (_net_device, mut control, runner) = cyw43::new(state, pwr, spi, &FW, &CLM).await;
+    // // 2. 初始化驱动
+    // let (_net_device, mut control, runner) = cyw43::new(state, pwr, spi, &FW, &CLM).await;
 
-    unsafe { embassy_executor::Spawner::for_current_executor() }.await.spawn(cyw43_task(runner).unwrap());
-    control.init(&*CLM).await;
+    // unsafe { embassy_executor::Spawner::for_current_executor() }.await.spawn(cyw43_task(runner).unwrap());
+    // control.init(&*CLM).await;
 
-    info!("ZeroClaw: CYW43 Initialized successfully.");
-    command_worker(cmd_reader, resp_writer, &mut adc, &mut temp_sensor, control).await;
+    // info!("ZeroClaw: CYW43 Initialized successfully.");
+    command_worker(cmd_reader, resp_writer, &mut adc, &mut temp_sensor, None).await;
 }
 /// 定义符合 Runner 生成逻辑的 Bus 类型
 type CywBus = cyw43::SpiBus<Output<'static>, cyw43_pio::PioSpi<'static, PIO1, 0>>;
@@ -248,7 +251,7 @@ async fn command_worker(
     resp_writer: embassy_sync::pipe::Writer<'static, NoopRawMutex, 512>,
     adc: &mut Adc<'static, Async>,
     temp_sensor: &mut Channel<'static>,
-    mut control: Control<'static>,
+    mut control: Option<Control<'static>>,
 ) -> ! {
     let mut line_buf: String<512> = String::new();
     let mut chunk = [0u8; 1];
@@ -261,7 +264,7 @@ async fn command_worker(
             if !line_buf.is_empty() {
                 if let Ok((req, _)) = serde_json_core::from_str::<Request>(&line_buf) {
                     // 直接传递 adc 和 temp_sensor，不需要 &mut，因为它们本身已经是可变引用
-                    let (ok, result, error) = execute_command(&req, adc, temp_sensor, Some(&mut control)).await;
+                    let (ok, result, error) = execute_command(&req, adc, temp_sensor, control.as_mut()).await;
                     let resp = Response {
                         id: req.id,
                         ok,
