@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tracing::{error, info,warn};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tracing::{info, warn, debug};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
-use tokio_serial::{SerialPortBuilderExt, SerialStream};
+use tokio_serial::{SerialPort, SerialPortBuilderExt, SerialStream};
 
 /// Allowed serial path patterns (security: deny arbitrary paths).
 const ALLOWED_PATH_PREFIXES: &[&str] = &[
@@ -23,8 +23,8 @@ const ALLOWED_PATH_PREFIXES: &[&str] = &[
     "/dev/tty.usbmodem",
     "/dev/cu.usbmodem",
     "/dev/tty.usbserial",
-    "/dev/cu.usbserial", // Arduino Uno (FTDI), clones
-    "COM",               // Windows
+    "/dev/cu.usbserial",
+    "COM",
 ];
 
 fn is_path_allowed(path: &str) -> bool {
@@ -44,52 +44,100 @@ async fn send_request_raw(port: &mut BufReader<SerialStream>, cmd: &str, args: V
     });
     let line = format!("{}\n", req);
 
+    // 1. Clear any stale data from the buffer before sending.
+    // We use a small timeout and read into a temporary buffer.
+    // This is safer than read_line which might hang if no newline is present.
+    let mut discard = [0u8; 1024];
+    while let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(20), port.read(&mut discard)).await {
+        if n == 0 { break; }
+        debug!("Discarded {} bytes of stale serial data", n);
+    }
+
+    // 2. Send request
+    debug!("Serial TX: {}", line.trim());
+    // Send an extra newline to ensure the board's line parser is reset
+    port.write_all(b"\n").await?;
     port.write_all(line.as_bytes()).await?;
     port.flush().await?;
 
-    let mut line_str = String::new();
-    port.read_line(&mut line_str).await?;
+    // 3. Read response with timeout
+    for _ in 0..3 {
+        let mut line_str = String::new();
+        match tokio::time::timeout(std::time::Duration::from_secs(10), port.read_line(&mut line_str)).await {
+            Ok(Ok(n)) => {
+                if n == 0 { return Err(anyhow::anyhow!("Serial connection closed")); }
+                let trimmed = line_str.trim();
+                if trimmed.is_empty() { continue; }
 
-    let resp: Value = serde_json::from_str(line_str.trim()).map_err(|e| anyhow::anyhow!("Invalid JSON from serial: {} (raw len: {})", e, line_str.len()))?;
-    let resp_id = resp["id"].as_str().unwrap_or("");
-    if resp_id != id_str {
-        anyhow::bail!("Response id mismatch: expected {}, got {}", id_str, resp_id);
+                debug!("Serial RX: {}", trimmed);
+                let resp: Value = serde_json::from_str(trimmed)
+                    .map_err(|e| anyhow::anyhow!("Invalid JSON from serial: {} (raw: '{}')", e, trimmed))?;
+
+                let resp_id = resp["id"].as_str().unwrap_or("");
+                if resp_id != id_str {
+                    warn!("Response ID mismatch: expected {}, got {}. Retrying read...", id_str, resp_id);
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Ok(Err(e)) => return Err(anyhow::anyhow!("Serial read error: {}", e)),
+            Err(_) => return Err(anyhow::anyhow!("Serial response timeout (10s)")),
+        }
     }
-    Ok(resp)
+
+    Err(anyhow::anyhow!("Failed to receive valid response after retries"))
 }
 
-/// Shared serial transport for tools. Pub(crate) for capabilities tool.
+/// Shared serial transport for tools.
 pub(crate) struct SerialTransport {
-    //store config for reconnection
     path: String,
     baud: u32,
-    //Port is Option to allow disconnected state
     port: Mutex<Option<BufReader<SerialStream>>>,
 }
 
 /// Timeout for serial request/response (seconds).
-const SERIAL_TIMEOUT_SECS: u64 = 5;
+const SERIAL_TIMEOUT_SECS: u64 = 15;
 
 impl SerialTransport {
-    /// Execute a command with auto-reconnection logic.
+    /// Execute a command with auto-reconnection and busy-wait logic.
     pub(crate) async fn call(&self, cmd: &str, args: Value) -> anyhow::Result<Value> {
         let mut guard = self.port.lock().await;
 
-        // Try up to 2 times: 1st attempt, and 1 retry if connection was broken/re-established
-        for i in 0..2 {
-            // 1. Connect if needed
+        for attempt in 0..3 {
             if guard.is_none() {
-                match tokio_serial::new(&self.path, self.baud).open_native_async() {
-                    Ok(p) => {
-                        *guard = Some(BufReader::new(p));
-                        // Only log reconnection if it's not the very first silent try
-                        info!("(Re)Connected to serial peripheral at {}", self.path);
+                info!("Connecting to serial peripheral at {} (Attempt {})...", self.path, attempt + 1);
+
+                let path = self.path.clone();
+                let baud = self.baud;
+
+                // WRAP OPEN IN SPAWN_BLOCKING with explicit DTR/RTS and exclusive mode disabled
+                let open_result = tokio::task::spawn_blocking(move || {
+                    tokio_serial::new(&path, baud)
+                        .flow_control(tokio_serial::FlowControl::None)
+                        .exclusive(false) // Sometimes helps on macOS
+                        .open_native_async()
+                }).await?;
+
+                match open_result {
+                    Ok(mut p) => {
+                        // Set DTR and RTS high - required by some CDC ACM implementations
+                        let _ = p.write_data_terminal_ready(true);
+                        let _ = p.write_request_to_send(true);
+
+                        let reader = BufReader::with_capacity(2048, p);
+                        *guard = Some(reader);
+                        info!("Connected to {} successfully.", self.path);
+                        // Wait for firmware boot/stabilization
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     }
                     Err(e) => {
-                        // If we can't connect on the last attempt, fail
-                        if i == 1 { return Err(anyhow::anyhow!("Failed to connect to {}: {}", self.path, e)); }
-
-                        // Otherwise wait a bit and retry loop
+                        let err_msg = e.to_string();
+                        if err_msg.contains("Busy") || err_msg.contains("busy") {
+                            warn!("Serial port {} is busy. Waiting for OS release...", self.path);
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            continue;
+                        }
+                        if attempt == 2 { return Err(anyhow::anyhow!("Failed to connect to {}: {}", self.path, e)); }
                         warn!("Connection to {} failed: {}. Retrying...", self.path, e);
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                         continue;
@@ -97,22 +145,21 @@ impl SerialTransport {
                 }
             }
 
-            // 2. Execute
             if let Some(port) = guard.as_mut() {
                 match send_request_raw(port, cmd, args.clone()).await {
                     Ok(v) => return Ok(v),
                     Err(e) => {
-                        warn!("Serial I/O error on {}: {}. Dropping connection.", self.path, e);
-                        *guard = None; // Mark as broken so next loop re-connects
+                        warn!("Serial I/O error on {}: {}. Resetting connection.", self.path, e);
+                        *guard = None;
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     }
                 }
             }
         }
 
-        Err(anyhow::anyhow!("Device {} unreachable after retries", self.path))
+        Err(anyhow::anyhow!("Device {} unreachable or busy after retries", self.path))
     }
 
-    /// Helper to execute a tool command and return a standard ToolResult.
     async fn request(&self, cmd: &str, args: Value) -> anyhow::Result<ToolResult> {
         let resp = tokio::time::timeout(
             std::time::Duration::from_secs(SERIAL_TIMEOUT_SECS),
@@ -121,27 +168,18 @@ impl SerialTransport {
         .await
         .map_err(|_| anyhow::anyhow!("Serial request timed out after {}s", SERIAL_TIMEOUT_SECS))??;
 
-        let ok = resp["ok"].as_bool().unwrap_or(false);
-        let result = resp["result"]
-            .as_str()
-            .map(String::from)
-            .unwrap_or_else(|| resp["result"].to_string());
-        let error = resp["error"].as_str().map(String::from);
-
         Ok(ToolResult {
-            success: ok,
-            output: result,
-            error,
+            success: resp["ok"].as_bool().unwrap_or(false),
+            output: resp["result"].as_str().map(String::from).unwrap_or_else(|| resp["result"].to_string()),
+            error: resp["error"].as_str().map(String::from),
         })
     }
 
-    /// Phase C: fetch capabilities from device (gpio pins, led_pin).
     pub async fn capabilities(&self) -> anyhow::Result<ToolResult> {
         self.request("capabilities", json!({})).await
     }
 }
 
-/// Serial peripheral for STM32, Arduino, etc. over USB CDC.
 pub struct SerialPeripheral {
     name: String,
     board_type: String,
@@ -149,35 +187,30 @@ pub struct SerialPeripheral {
 }
 
 impl SerialPeripheral {
-    /// Create and connect to a serial peripheral.
-    #[allow(clippy::unused_async)]
     pub async fn connect(config: &PeripheralBoardConfig) -> anyhow::Result<Self> {
-        let path = config
-            .path
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Serial peripheral requires path"))?;
+        let raw_path = config.path.as_deref().ok_or_else(|| anyhow::anyhow!("Serial path required"))?;
 
-        if !is_path_allowed(path) {
-            anyhow::bail!(
-                "Serial path not allowed: {}. Allowed: /dev/ttyACM*, /dev/ttyUSB*, /dev/tty.usbmodem*, /dev/cu.usbmodem*",
-                path
-            );
+        if !is_path_allowed(raw_path) {
+            anyhow::bail!("Forbidden serial path: {}", raw_path);
         }
 
-        // Try initial connection, but don't fail hard if unplugged.
-        let port_stream = tokio_serial::new(path, config.baud).open_native_async().ok().map(BufReader::new);
-
-        if port_stream.is_some() {
-            info!("Connected to serial peripheral: {} at {} ({} baud)", config.board, path, config.baud);
+        #[cfg(target_os = "macos")]
+        let path = if raw_path.contains("tty.usbmodem") {
+            raw_path.replace("tty.usbmodem", "cu.usbmodem")
+        } else if raw_path.contains("tty.usbserial") {
+            raw_path.replace("tty.usbserial", "cu.usbserial")
         } else {
-            warn!("Could not connect to {} at startup. Will retry on first use.", path);
-        }
+            raw_path.to_string()
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let path = raw_path.to_string();
 
         let name = format!("{}-{}", config.board, path.replace('/', "_"));
         let transport = Arc::new(SerialTransport {
-            path: path.to_string(),
+            path,
             baud: config.baud,
-            port: Mutex::new(port_stream),
+            port: Mutex::new(None),
         });
 
         Ok(Self {
@@ -190,130 +223,67 @@ impl SerialPeripheral {
 
 #[async_trait]
 impl Peripheral for SerialPeripheral {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn board_type(&self) -> &str {
-        &self.board_type
-    }
-
-    async fn connect(&mut self) -> anyhow::Result<()> {
-        Ok(())
-    }
-
+    fn name(&self) -> &str { &self.name }
+    fn board_type(&self) -> &str { &self.board_type }
+    async fn connect(&mut self) -> anyhow::Result<()> { Ok(()) }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
+        let mut guard = self.transport.port.lock().await;
+        *guard = None;
         Ok(())
     }
-
     async fn health_check(&self) -> bool {
-        self.transport
-            .request("ping", json!({}))
-            .await
-            .map(|r| r.success)
-            .unwrap_or(false)
+        self.transport.request("ping", json!({})).await.map(|r| r.success).unwrap_or(false)
     }
-
     fn tools(&self) -> Vec<Box<dyn Tool>> {
         vec![
-            Box::new(GpioReadTool {
-                board_name: self.board_type.clone(),
-                transport: self.transport.clone(),
-            }),
-            Box::new(GpioWriteTool {
-                board_name: self.board_type.clone(),
-                transport: self.transport.clone(),
-            }),
-            // --- 新增这一项 ---
-            Box::new(ReadTempTool {
-                board_name: self.board_type.clone(),
-                transport: self.transport.clone(),
-            }),
-            Box::new(SetWifiTool {
-                board_name: self.board_type.clone(),
-                transport: self.transport.clone(),
-            }),
+            Box::new(GpioReadTool { board_name: self.board_type.clone(), transport: self.transport.clone() }),
+            Box::new(GpioWriteTool { board_name: self.board_type.clone(), transport: self.transport.clone() }),
+            Box::new(ReadTempTool { board_name: self.board_type.clone(), transport: self.transport.clone() }),
+            Box::new(SetWifiTool { board_name: self.board_type.clone(), transport: self.transport.clone() }),
+            Box::new(WifiStatusTool { board_name: self.board_type.clone(), transport: self.transport.clone() }),
         ]
     }
 }
 
 impl SerialPeripheral {
-    /// Expose transport for capabilities tool (Phase C).
-    pub(crate) fn transport(&self) -> Arc<SerialTransport> {
-        self.transport.clone()
-    }
+    pub(crate) fn transport(&self) -> Arc<SerialTransport> { self.transport.clone() }
 }
 
-/// Tool: read GPIO pin value.
-struct GpioReadTool {
-    board_name: String,
-    transport: Arc<SerialTransport>,
-}
-
+struct GpioReadTool { board_name: String, transport: Arc<SerialTransport> }
 #[async_trait]
 impl Tool for GpioReadTool {
-    fn name(&self) -> &str {
-        "gpio_read"
-    }
-
-    fn description(&self) -> &str {
-        // Dynamic description helps LLM identify the specific board
-        Box::leak(format!("Read the value (0 or 1) of a GPIO pin on the connected '{}' board", self.board_name).into_boxed_str())
-    }
-
+    fn name(&self) -> &str { "gpio_read" }
+    fn description(&self) -> &str { Box::leak(format!("Read GPIO (0/1) on '{}' board. Pico 2 W Pin 25 is LED.", self.board_name).into_boxed_str()) }
     fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "pin": {
-                    "type": "integer",
-                    "description": "GPIO pin number"
-                }
-            },
-            "required": ["pin"]
-        })
+        json!({ "type": "object", "properties": { "pin": { "type": "integer" } }, "required": ["pin"] })
     }
-
     async fn execute(&self, args: Value) -> anyhow::Result<ToolResult> {
-        let pin = args
-            .get("pin")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("Missing 'pin' parameter"))?;
-        self.transport
-            .request("gpio_read", json!({ "pin": pin }))
-            .await
+        let pin = args.get("pin").and_then(|v| v.as_u64()).ok_or_else(|| anyhow::anyhow!("Missing 'pin'"))?;
+        self.transport.request("gpio_read", json!({ "pin": pin })).await
     }
 }
 
-/// Tool: write GPIO pin value.
-struct GpioWriteTool {
-    board_name: String,
-    transport: Arc<SerialTransport>,
-}
-/// Tool: read internal temperature.
-struct ReadTempTool {
-    board_name: String,
-    transport: Arc<SerialTransport>,
+struct GpioWriteTool { board_name: String, transport: Arc<SerialTransport> }
+#[async_trait]
+impl Tool for GpioWriteTool {
+    fn name(&self) -> &str { "gpio_write" }
+    fn description(&self) -> &str { Box::leak(format!("Set GPIO (0/1) on '{}' board. CRITICAL: For Raspberry Pi Pico 2 W, the onboard LED is on Pin 25.", self.board_name).into_boxed_str()) }
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object", "properties": { "pin": { "type": "integer" }, "value": { "type": "integer" } }, "required": ["pin", "value"] })
+    }
+    async fn execute(&self, args: Value) -> anyhow::Result<ToolResult> {
+        let pin = args.get("pin").and_then(|v| v.as_u64()).ok_or_else(|| anyhow::anyhow!("Missing 'pin'"))?;
+        let value = args.get("value").and_then(|v| v.as_u64()).ok_or_else(|| anyhow::anyhow!("Missing 'value'"))?;
+        self.transport.request("gpio_write", json!({ "pin": pin, "value": value })).await
+    }
 }
 
+struct ReadTempTool { board_name: String, transport: Arc<SerialTransport> }
 #[async_trait]
 impl Tool for ReadTempTool {
-    fn name(&self) -> &str {
-        "read_temperature"
-    }
-
-    fn description(&self) -> &str {
-        Box::leak(format!("Read the internal temperature (Celsius) of the connected '{}' board", self.board_name).into_boxed_str())
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {},
-            "required": []
-        })
-    }
-
+    fn name(&self) -> &str { "read_temperature" }
+    fn description(&self) -> &str { Box::leak(format!("Read internal temperature of '{}' board", self.board_name).into_boxed_str()) }
+    fn parameters_schema(&self) -> Value { json!({ "type": "object", "properties": {} }) }
     async fn execute(&self, _args: Value) -> anyhow::Result<ToolResult> {
         let resp = self.transport.call("read_temp", json!({})).await?;
 
@@ -323,9 +293,9 @@ impl Tool for ReadTempTool {
 
         let output = if ok {
             let temp_val = result_str.parse::<f64>().unwrap_or(0.0);
-            json!({ 
+            json!({
                 "temperature_celsius": temp_val,
-                "raw_response": result_str 
+                "raw_response": result_str
             }).to_string()
         } else {
             result_str.to_string()
@@ -339,87 +309,40 @@ impl Tool for ReadTempTool {
     }
 }
 
-#[async_trait]
-impl Tool for GpioWriteTool {
-    fn name(&self) -> &str {
-        "gpio_write"
-    }
-
-    fn description(&self) -> &str {
-        Box::leak(format!("Set a GPIO pin high (1) or low (0) on the connected '{}' board (e.g. Pin 25 for Pico LED)", self.board_name).into_boxed_str())
-    }
-
-    fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "pin": {
-                    "type": "integer",
-                    "description": "GPIO pin number"
-                },
-                "value": {
-                    "type": "integer",
-                    "description": "0 for low, 1 for high"
-                }
-            },
-            "required": ["pin", "value"]
-        })
-    }
-
-    async fn execute(&self, args: Value) -> anyhow::Result<ToolResult> {
-        let pin = args
-            .get("pin")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("Missing 'pin' parameter"))?;
-        let value = args
-            .get("value")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| anyhow::anyhow!("Missing 'value' parameter"))?;
-        self.transport
-            .request("gpio_write", json!({ "pin": pin, "value": value }))
-            .await
-    }
-}
-
-/// Tool: configure WiFi credentials.
-struct SetWifiTool {
-    board_name: String,
-    transport: Arc<SerialTransport>,
-}
-
+struct SetWifiTool { board_name: String, transport: Arc<SerialTransport> }
 #[async_trait]
 impl Tool for SetWifiTool {
-    fn name(&self) -> &str {
-        "set_wifi"
-    }
-
-    fn description(&self) -> &str {
-        Box::leak(format!("Configure WiFi credentials for the connected '{}' board", self.board_name).into_boxed_str())
-    }
-
+    fn name(&self) -> &str { "set_wifi" }
+    fn description(&self) -> &str { Box::leak(format!("Configure WiFi on '{}' board", self.board_name).into_boxed_str()) }
     fn parameters_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "ssid": {
-                    "type": "string",
-                    "description": "WiFi SSID"
-                },
-                "password": {
-                    "type": "string",
-                    "description": "WiFi Password"
-                }
-            },
-            "required": ["ssid", "password"]
-        })
+        json!({ "type": "object", "properties": { "ssid": { "type": "string" }, "password": { "type": "string" } }, "required": ["ssid", "password"] })
     }
-
     async fn execute(&self, args: Value) -> anyhow::Result<ToolResult> {
         let ssid = args.get("ssid").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("Missing 'ssid' parameter"))?;
         let password = args.get("password").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("Missing 'password' parameter"))?;
 
         self.transport
             .request("set_wifi", json!({ "ssid": ssid, "password": password }))
+            .await
+    }
+}
+
+struct WifiStatusTool { board_name: String, transport: Arc<SerialTransport> }
+#[async_trait]
+impl Tool for WifiStatusTool {
+    fn name(&self) -> &str { "wifi_status" }
+    fn description(&self) -> &str { Box::leak(format!("Check WiFi status on '{}' board", self.board_name).into_boxed_str()) }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {},
+            "required": []
+        })
+    }
+
+    async fn execute(&self, _args: Value) -> anyhow::Result<ToolResult> {
+        self.transport
+            .request("wifi_status", json!({}))
             .await
     }
 }
