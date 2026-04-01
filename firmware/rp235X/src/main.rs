@@ -3,26 +3,27 @@
 #![allow(async_fn_in_trait)]
 
 use core::fmt::Write;
+use cyw43::aligned_bytes;
+use cyw43_pio::{PioSpi, RM2_CLOCK_DIVIDER};
 use defmt::{info};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_rp::adc::{Adc, Async, Channel, Config as AdcConfig, InterruptHandler as AdcInterruptHandler};
 use embassy_rp::bind_interrupts;
 use embassy_rp::block::ImageDef;
-use embassy_time::{Duration, Timer};
 use embassy_rp::gpio::{AnyPin, Flex, Level, Output};
-use embassy_rp::peripherals::{DMA_CH0, PIO0, PIO1, USB, PIN_23, PIN_24, PIN_25, PIN_29};
+use embassy_rp::peripherals::{DMA_CH0, PIO0, USB, PIN_23, PIN_24, PIN_25, PIN_29};
 use embassy_rp::usb::{Driver as UsbDriver, InterruptHandler as UsbInterruptHandler};
 use embassy_rp::{pio, Peri, interrupt::{InterruptExt, Priority}};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use cyw43::{A4, Aligned, Control};
+use cyw43::Control;
 use embassy_sync::pipe::Pipe;
 use embassy_sync::mutex::Mutex;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, Receiver, Sender, State};
 use embassy_usb::driver::EndpointError;
 use embassy_usb::{Builder, Config};
+use embassy_time::{Duration, Timer};
 use heapless::String;
-use portable_atomic::AtomicU32;
 use serde::{Deserialize, Serialize};
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
@@ -33,7 +34,6 @@ bind_interrupts!(struct Irqs {
     ADC_IRQ_FIFO => AdcInterruptHandler;
     PIO0_IRQ_0 => pio::InterruptHandler<PIO0>;
     DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>;
-    PIO1_IRQ_0 => pio::InterruptHandler<PIO1>;
 });
 
 // --- Protocol Structs ---
@@ -69,14 +69,7 @@ struct Response<'a> {
 }
 
 // --- Global State ---
-static PIN_OUTPUT_MASK: AtomicU32 = AtomicU32::new(0);
-static PIN_VALUE_MASK: AtomicU32 = AtomicU32::new(0);
 static WIFI_CONTROL: StaticCell<Mutex<NoopRawMutex, Option<Control<'static>>>> = StaticCell::new();
-
-#[link_section = ".flash_data"]
-static FW: Aligned<A4, [u8; 231077]> = Aligned(*include_bytes!("../cyw43-firmware/43439A0.bin"));
-#[link_section = ".flash_data"]
-static CLM: Aligned<A4, [u8; 984]> = Aligned(*include_bytes!("../cyw43-firmware/43439A0_clm.bin"));
 
 #[link_section = ".start_block"]
 #[used]
@@ -116,7 +109,7 @@ async fn main(spawner: Spawner) {
     // Pipes
     static CMD_PIPE: StaticCell<Pipe<NoopRawMutex, 512>> = StaticCell::new();
     let cmd_pipe = CMD_PIPE.init(Pipe::new());
-    let (cmd_reader, cmd_writer) = cmd_pipe.split();
+    let (cmd_reader, mut cmd_writer) = cmd_pipe.split();
 
     static RESP_PIPE: StaticCell<Pipe<NoopRawMutex, 512>> = StaticCell::new();
     let resp_pipe = RESP_PIPE.init(Pipe::new());
@@ -135,7 +128,7 @@ async fn main(spawner: Spawner) {
 
     // 3. Background WiFi Init
     spawner.spawn(wifi_init_task(
-        p.PIO1, p.PIN_23, p.PIN_25, p.PIN_24, p.PIN_29, p.DMA_CH0,
+        p.PIO0, p.PIN_23, p.PIN_25, p.PIN_24, p.PIN_29, p.DMA_CH0,
         wifi_ctrl_mutex
     ).unwrap());
 }
@@ -225,7 +218,7 @@ async fn command_worker_task(
 
 #[embassy_executor::task]
 async fn wifi_init_task(
-    pio_periph: Peri<'static, PIO1>,
+    pio_periph: Peri<'static, PIO0>,
     pwr_pin: Peri<'static, PIN_23>,
     cs_pin: Peri<'static, PIN_25>,
     dio_pin: Peri<'static, PIN_24>,
@@ -233,25 +226,34 @@ async fn wifi_init_task(
     dma_ch: Peri<'static, DMA_CH0>,
     wifi_ctrl: &'static Mutex<NoopRawMutex, Option<Control<'static>>>,
 ) {
-    Timer::after(Duration::from_secs(2)).await;
-    let pwr = Output::new(pwr_pin, Level::High);
+    let fw = aligned_bytes!("../cyw43-firmware/43439A0.bin");
+    let clm = aligned_bytes!("../cyw43-firmware/43439A0_clm.bin");
+    let nvram = aligned_bytes!("../cyw43-firmware/nvram_rp2040.bin");
+
+    // Initial delay to ensure USB is stable
+    Timer::after(Duration::from_secs(5)).await;
+
+    let pwr = Output::new(pwr_pin, Level::Low);
     let cs = Output::new(cs_pin, Level::High);
     let mut pio = pio::Pio::new(pio_periph, Irqs);
     let dma = embassy_rp::dma::Channel::new(dma_ch, Irqs);
-    let spi = cyw43_pio::PioSpi::new(&mut pio.common, pio.sm0, fixed::FixedU32::from_num(25), pio.irq0, cs, dio_pin, clk_pin, dma);
+    let spi = PioSpi::new(&mut pio.common, pio.sm0, RM2_CLOCK_DIVIDER, pio.irq0, cs, dio_pin, clk_pin, dma);
 
     static STATE: StaticCell<cyw43::State> = StaticCell::new();
-    let (_net_device, mut control, runner) = cyw43::new(STATE.init(cyw43::State::new()), pwr, spi, &FW, &CLM).await;
+    let state = STATE.init(cyw43::State::new());
+    let (_net_device, mut control, runner) = cyw43::new(state, pwr, spi, fw, nvram).await;
 
     let spawner = unsafe { embassy_executor::Spawner::for_current_executor().await };
     spawner.spawn(cyw43_runner_task(runner).unwrap());
 
-    control.init(&*CLM).await;
+    control.init(clm).await;
+    control.set_power_management(cyw43::PowerManagementMode::PowerSave).await;
+
     wifi_ctrl.lock().await.replace(control);
     info!("WiFi Controller Ready.");
 }
 
-type CywBus = cyw43::SpiBus<Output<'static>, cyw43_pio::PioSpi<'static, PIO1, 0>>;
+type CywBus = cyw43::SpiBus<Output<'static>, cyw43_pio::PioSpi<'static, PIO0, 0>>;
 #[embassy_executor::task]
 async fn cyw43_runner_task(runner: cyw43::Runner<'static, CywBus>) -> ! {
     runner.run().await
@@ -289,25 +291,35 @@ async fn execute_command(
                 }
             }
         }
+        "wifi_status" => {
+            if control.is_some() {
+                let _ = result.push_str("active");
+            } else {
+                let _ = result.push_str("initializing");
+            }
+            (true, result, error)
+        }
         "gpio_write" => {
             let pin_num = req.args.pin.unwrap_or(255);
             let val = req.args.value.unwrap_or(0) > 0;
 
-            if [23, 24, 25, 29].contains(&pin_num) {
-                if pin_num == 25 {
-                    if let Some(c) = control {
-                        c.gpio_set(0, val).await;
-                        let _ = result.push_str("done");
-                        return (true, result, error);
-                    } else {
-                        let _ = error.push_str("WIFI_NOT_READY");
-                        return (false, result, error);
-                    }
+            if pin_num == 25 {
+                if let Some(c) = control {
+                    c.gpio_set(0, val).await;
+                    let _ = result.push_str("done");
+                    return (true, result, error);
+                } else {
+                    let _ = error.push_str("WIFI_NOT_READY");
+                    return (false, result, error);
                 }
+            }
+
+            if [23, 24, 29].contains(&pin_num) {
                 let _ = error.push_str("RESERVED_PIN");
                 return (false, result, error);
             }
 
+            use embassy_rp::gpio::AnyPin;
             let pin = unsafe { AnyPin::steal(pin_num) };
             let mut p = Flex::new(pin);
             p.set_as_output();
